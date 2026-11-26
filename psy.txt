@@ -1,0 +1,600 @@
+--[[
+	Psychedelic  |  Liquid Glass UI  (Dark Edition)
+	- 120 FPS cap (setfpscap) + UI animations run every frame
+	- Info bar (254x30): pill, player AVATAR, hover / press / drag animations, rotating border, ping indicator
+	  tap = open menu, drag = move
+	- Sections wrapped in do ... end (200 local variable limit safe)
+	- Menu is always centered, keybind: RightShift
+	- Visuals: ONE feature "Korblox + Headless" (R6 + R15, local only), slider only
+	- ESP tab (icon 99981886165940): sub tabs [ Chams | Esp | Visuals ]
+	  * Chams  = BoxHandleAdornment (NOT Highlight), one box per body part
+	             (Head, Torso / UpperTorso / LowerTorso, arms, legs; R6 + R15)
+	             head box is always a clean cube => every head has the same proportions
+	             color picker (HSV palette + hue bar + presets), rainbow, transparency
+	  * Esp    = placeholder
+	  * Visuals= "Hide Skin": hides the real skin of players + NPCs, only the chams boxes stay
+	  * Accessories / Tools / weapons are ignored by the boxes (but hidden by Hide Skin)
+	  * Players + NPCs (any Model with a Humanoid), local player excluded
+	  * Dead are removed automatically, new / respawned are attached instantly
+	  * Checked every ~1 ms (RenderStepped + Heartbeat + Stepped), error-proof loop
+	- Sliders: only ONE slider / palette can be dragged at a time (global lock),
+	  animated rolling numbers + scrub "tick" sound with pitch following the value
+]]
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
+local ContentProvider = game:GetService("ContentProvider")
+local MarketplaceService = game:GetService("MarketplaceService")
+local GuiService = game:GetService("GuiService")
+local Stats = game:GetService("Stats")
+local Debris = game:GetService("Debris")
+local LocalPlayer = Players.LocalPlayer
+--------------------------------------------------------------------
+-- 120 FPS
+--------------------------------------------------------------------
+pcall(function()
+	if setfpscap then
+		setfpscap(120)
+	end
+end)
+--------------------------------------------------------------------
+-- CONFIG
+--------------------------------------------------------------------
+local CFG = {
+	Title = "Psychedelic",
+	LogoAsset = "rbxassetid://118851758512614",
+	Background = "rbxassetid://83115826267995",
+	TitleFontFace = Font.new("rbxasset://fonts/families/Montserrat.json", Enum.FontWeight.SemiBold, Enum.FontStyle.Italic),
+	TitleColor = Color3.fromRGB(232, 234, 240),
+	TitleSize = 20,
+	ToggleKey = Enum.KeyCode.RightShift,
+	BaseVolume = 3,
+}
+local ASSETS = {
+	TabHome = "rbxassetid://137630989302093",
+	TabFeatures = "rbxassetid://127697712817608",
+	TabVisuals = "rbxassetid://108302440602616",
+	TabESP = "rbxassetid://99981886165940",
+	VisualsFeature = "rbxassetid://85520539020901",
+	FlyOff = "rbxassetid://71825521501768",
+	FlyOn = "rbxassetid://91562633676382",
+	NoclipOff = "rbxassetid://95628601737523",
+	NoclipOn = "rbxassetid://97846398289202",
+}
+local SOUNDS = {
+	Click = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/button.wav", speed = 1.00, vol = 1.0 },
+	Tab   = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/switch.wav", speed = 1.30, vol = 1.0 },
+	On    = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/switch.wav", speed = 1.55, vol = 1.0 },
+	Off   = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/button.wav", speed = 0.78, vol = 1.0 },
+	Open  = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/switch.wav", speed = 0.90, vol = 1.2 },
+	Close = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/button.wav", speed = 0.65, vol = 1.2 },
+	Pop   = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/snap.mp3",   speed = 1.80, vol = 0.9 },
+	Tick  = { id = "rbxassetid://6895079853", fb = "rbxasset://sounds/switch.wav", speed = 1.60, vol = 0.55 },
+}
+local WHITE = Color3.new(1, 1, 1)
+local BLACK = Color3.new(0, 0, 0)
+local ACCENT = Color3.fromRGB(236, 241, 250)
+local TEXT = Color3.fromRGB(236, 238, 243)
+local SUB = Color3.fromRGB(140, 146, 158)
+local DARK = Color3.fromRGB(4, 4, 6)
+local GLASS = Color3.fromRGB(12, 12, 16)
+local GOLD = Color3.fromRGB(245, 185, 66)
+local PURPLE = Color3.fromRGB(168, 85, 247)
+local GREEN = Color3.fromRGB(110, 235, 150)
+local YELLOW = Color3.fromRGB(245, 205, 80)
+local RED = Color3.fromRGB(250, 95, 95)
+--------------------------------------------------------------------
+-- Cleanup of an old copy
+--------------------------------------------------------------------
+local env = (getgenv and getgenv()) or _G
+if env.psychedelic_ui and env.psychedelic_ui.Destroy then
+	pcall(env.psychedelic_ui.Destroy)
+end
+--------------------------------------------------------------------
+-- Utilities
+--------------------------------------------------------------------
+local conns = {}
+local ticks = {}
+local cleanups = {}
+local function bind(signal, fn)
+	local c = signal:Connect(fn)
+	table.insert(conns, c)
+	return c
+end
+local function new(class, props, children)
+	local inst = Instance.new(class)
+	local parent
+	for k, v in pairs(props or {}) do
+		if k == "Parent" then
+			parent = v
+		else
+			inst[k] = v
+		end
+	end
+	for _, c in ipairs(children or {}) do
+		c.Parent = inst
+	end
+	if parent then
+		inst.Parent = parent
+	end
+	return inst
+end
+local function tween(obj, t, props, style, dir)
+	local tw = TweenService:Create(obj, TweenInfo.new(t, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), props)
+	tw:Play()
+	return tw
+end
+local function corner(parent, r)
+	return new("UICorner", { CornerRadius = UDim.new(0, r), Parent = parent })
+end
+local function pill()
+	return new("UICorner", { CornerRadius = UDim.new(1, 0) })
+end
+local function stroke(parent, transparency, thickness, color)
+	return new("UIStroke", {
+		Color = color or WHITE,
+		Transparency = transparency or 0.8,
+		Thickness = thickness or 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Parent = parent,
+	})
+end
+local function textLabel(props)
+	local p = {
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 13,
+		TextColor3 = TEXT,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		BorderSizePixel = 0,
+	}
+	for k, v in pairs(props) do
+		p[k] = v
+	end
+	return new("TextLabel", p)
+end
+local function seq(...)
+	local pts = {}
+	for _, p in ipairs({ ... }) do
+		table.insert(pts, NumberSequenceKeypoint.new(p[1], p[2]))
+	end
+	return NumberSequence.new(pts)
+end
+--------------------------------------------------------------------
+-- Shared bridge tables between blocks (saves local variables)
+--------------------------------------------------------------------
+local Vis = { Enabled = false, Apply = nil }          -- Korblox + Headless
+local PreviewAPI = { Refresh = nil }                  -- character preview on the right
+local Chams = {                                       -- ESP (all state lives in this ONE table)
+	Enabled = false,
+	HideSkin = false,
+	Rainbow = false,
+	Color = Color3.fromRGB(168, 85, 247),
+	Transparency = 0.45,
+	Page = nil,        -- ESP page frame (filled by the UI block)
+	SetEnabled = nil,  -- filled by the engine block
+	SetHideSkin = nil, -- filled by the engine block
+}
+--------------------------------------------------------------------
+-- Fader: smooth transparency of a whole GUI tree without CanvasGroup
+--------------------------------------------------------------------
+local function makeFader(root, nv)
+	local items = {}
+	local function reg(inst)
+		if inst:GetAttribute("NoFade") then return end
+		local e
+		if inst:IsA("GuiObject") then
+			e = { i = inst, bg = inst.BackgroundTransparency }
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+				e.tx = inst.TextTransparency
+			end
+			if inst:IsA("ImageLabel") or inst:IsA("ImageButton") or inst:IsA("ViewportFrame") then
+				e.im = inst.ImageTransparency
+			end
+		elseif inst:IsA("UIStroke") then
+			e = { i = inst, st = inst.Transparency }
+		end
+		if e then table.insert(items, e) end
+	end
+	reg(root)
+	for _, d in ipairs(root:GetDescendants()) do reg(d) end
+	local function apply(a)
+		for _, e in ipairs(items) do
+			local i = e.i
+			if e.st then
+				i.Transparency = 1 - (1 - e.st) * a
+			else
+				local bg = i:GetAttribute("BaseBG") or e.bg
+				i.BackgroundTransparency = 1 - (1 - bg) * a
+				if e.tx then i.TextTransparency = 1 - (1 - e.tx) * a end
+				if e.im then i.ImageTransparency = 1 - (1 - e.im) * a end
+			end
+		end
+	end
+	nv.Changed:Connect(apply)
+	apply(nv.Value)
+end
+--------------------------------------------------------------------
+-- Sound
+--------------------------------------------------------------------
+local soundEnabled = true
+local soundVolume = 1
+local soundObjs = {}
+for name, d in pairs(SOUNDS) do
+	local s = new("Sound", {
+		Name = "psy_" .. name,
+		SoundId = d.id,
+		Volume = CFG.BaseVolume * d.vol,
+		PlaybackSpeed = d.speed,
+		Parent = SoundService,
+	})
+	soundObjs[name] = { s = s, d = d }
+	task.spawn(function()
+		pcall(function()
+			ContentProvider:PreloadAsync({ s })
+		end)
+		if s.TimeLength == 0 then
+			s.SoundId = d.fb
+		end
+	end)
+end
+local function play(name)
+	if not soundEnabled then return end
+	local o = soundObjs[name]
+	if not o then return end
+	local c = o.s:Clone()
+	c.Volume = math.clamp(CFG.BaseVolume * o.d.vol * soundVolume, 0, 10)
+	c.Parent = SoundService
+	c:Play()
+	Debris:AddItem(c, 4)
+end
+--------------------------------------------------------------------
+-- ScreenGui / Blur
+--------------------------------------------------------------------
+local function getGuiParent()
+	local ok, res = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and res then return res end
+	ok, res = pcall(function()
+		local cg = game:GetService("CoreGui")
+		local t = Instance.new("Folder")
+		t.Parent = cg
+		t:Destroy()
+		return cg
+	end)
+	if ok and res then return res end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+local gui = new("ScreenGui", {
+	Name = "Psychedelic_UI",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 999,
+	Parent = getGuiParent(),
+})
+local floatGui = new("ScreenGui", {
+	Name = "Psychedelic_FloatingBtn",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 1000,
+	Parent = getGuiParent(),
+})
+local blur = new("BlurEffect", { Name = "psy_blur", Size = 0, Parent = Lighting })
+local blurOn = true
+--------------------------------------------------------------------
+-- Sizes / Holder (FIXED IN THE CENTER)
+--------------------------------------------------------------------
+local W_RAIL, RAIL_GAP = 76, 12
+local RAIL_H = 430 -- taller rail: 4 tabs (Home / Features / Visuals / ESP)
+local W_MAIN, W_SIDE, H, GAP = 560, 250, 460, 20
+local MAIN_X = W_RAIL + RAIL_GAP
+local TOTAL_W = MAIN_X + W_MAIN + GAP + W_SIDE
+local SIDE_OPEN_X = MAIN_X + W_MAIN + GAP
+local SIDE_CLOSED_X = MAIN_X + 330
+local CONTENT_W = W_MAIN - 28
+local CENTER_ANCHOR = Vector2.new(0.5, 0.5)
+local CENTER_POS = UDim2.fromScale(0.5, 0.5)
+local holder = new("Frame", {
+	Name = "Holder",
+	AnchorPoint = CENTER_ANCHOR,
+	Position = CENTER_POS,
+	Size = UDim2.fromOffset(TOTAL_W, H),
+	BackgroundTransparency = 1,
+	Visible = false,
+	Parent = gui,
+})
+bind(holder:GetPropertyChangedSignal("Position"), function()
+	if holder.Position ~= CENTER_POS then
+		holder.Position = CENTER_POS
+	end
+end)
+bind(holder:GetPropertyChangedSignal("AnchorPoint"), function()
+	if holder.AnchorPoint ~= CENTER_ANCHOR then
+		holder.AnchorPoint = CENTER_ANCHOR
+	end
+end)
+local uiScale = new("UIScale", { Parent = holder })
+local anim = Instance.new("NumberValue")
+anim.Value = 0.8
+local mainAlpha = Instance.new("NumberValue")
+local sideAlpha = Instance.new("NumberValue")
+local baseScale = 1
+local function applyScale()
+	uiScale.Scale = baseScale * anim.Value
+end
+bind(anim.Changed, applyScale)
+--------------------------------------------------------------------
+-- Glass elements (dark)
+--------------------------------------------------------------------
+local function glassPanel(parent, pos, size, radius, transp)
+	local f = new("Frame", {
+		Position = pos,
+		Size = size,
+		BackgroundColor3 = GLASS,
+		BackgroundTransparency = 0.6 + (transp or 0.9) * 0.4,
+		BorderSizePixel = 0,
+		Parent = parent,
+	})
+	corner(f, radius or 16)
+	new("UIGradient", {
+		Rotation = 60,
+		Transparency = seq({ 0, 0 }, { 0.55, 0.1 }, { 1, 0.2 }),
+		Parent = f,
+	})
+	local st = stroke(f, 0.7, 1)
+	new("UIGradient", {
+		Rotation = 45,
+		Transparency = seq({ 0, 0 }, { 0.5, 0.8 }, { 1, 0.2 }),
+		Parent = st,
+	})
+	local hl = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 1),
+		Size = UDim2.new(1, -(radius or 16) * 1.4, 0, 1),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.8,
+		BorderSizePixel = 0,
+		Parent = f,
+	})
+	new("UIGradient", { Transparency = seq({ 0, 1 }, { 0.5, 0 }, { 1, 1 }), Parent = hl })
+	return f
+end
+local function glassBase(group, phase, radius)
+	local backdrop = new("ImageLabel", {
+		Name = "Backdrop",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.fromRGB(4, 4, 6),
+		Image = CFG.Background,
+		ImageColor3 = WHITE,
+		ScaleType = Enum.ScaleType.Crop,
+		BorderSizePixel = 0,
+		Parent = group,
+	})
+	local veil = new("Frame", {
+		Name = "Veil",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = BLACK,
+		BackgroundTransparency = 0.82,
+		BorderSizePixel = 0,
+		Parent = group,
+	})
+	new("UIGradient", { Rotation = 55, Transparency = seq({ 0, 0 }, { 0.5, 0.15 }, { 1, 0.05 }), Parent = veil })
+	corner(backdrop, radius)
+	corner(veil, radius)
+	local edge = new("Frame", {
+		Name = "Edge",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Parent = group,
+	})
+	corner(edge, radius)
+	local es = stroke(edge, 0.45, 2)
+	local eg = new("UIGradient", {
+		Transparency = seq({ 0, 0 }, { 0.25, 0.9 }, { 0.5, 0.15 }, { 0.75, 0.9 }, { 1, 0 }),
+		Parent = es,
+	})
+	-- border rotation runs every frame (smooth at 120 Hz)
+	table.insert(ticks, function(t, dt)
+		eg.Rotation = (t * 40 + phase * 57) % 360
+	end)
+end
+--------------------------------------------------------------------
+-- Groups: side (right), main (content), rail (tab bar)
+--------------------------------------------------------------------
+local side = new("Frame", {
+	Name = "Side",
+	Position = UDim2.fromOffset(SIDE_CLOSED_X, 0),
+	Size = UDim2.fromOffset(W_SIDE, H),
+	BackgroundColor3 = DARK,
+	BorderSizePixel = 0,
+	Parent = holder,
+})
+corner(side, 22)
+local main = new("Frame", {
+	Name = "Main",
+	Position = UDim2.fromOffset(MAIN_X, 0),
+	Size = UDim2.fromOffset(W_MAIN, H),
+	BackgroundColor3 = DARK,
+	BorderSizePixel = 0,
+	Active = true,
+	Parent = holder,
+})
+corner(main, 22)
+local rail = new("Frame", {
+	Name = "TabRail",
+	Position = UDim2.fromOffset(0, math.floor((H - RAIL_H) / 2)),
+	Size = UDim2.fromOffset(W_RAIL, RAIL_H),
+	BackgroundColor3 = DARK,
+	BorderSizePixel = 0,
+	Active = true,
+	Parent = holder,
+})
+corner(rail, 22)
+glassBase(side, 2.1, 22)
+glassBase(main, 0, 22)
+glassBase(rail, 1.2, 22)
+--------------------------------------------------------------------
+-- Ripple
+--------------------------------------------------------------------
+local function ripple(container)
+	local m = UIS:GetMouseLocation()
+	local s = math.max(uiScale.Scale, 0.01)
+	local rel = (m - container.AbsolutePosition) / s
+	local d = math.max(container.AbsoluteSize.X, container.AbsoluteSize.Y) / s * 2.2
+	local c = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(rel.X, rel.Y),
+		Size = UDim2.fromOffset(0, 0),
+		BackgroundColor3 = WHITE,
+		BackgroundTransparency = 0.82,
+		BorderSizePixel = 0,
+		Parent = container,
+	}, { pill() })
+	tween(c, 0.75, { Size = UDim2.fromOffset(d, d), BackgroundTransparency = 1 })
+	Debris:AddItem(c, 0.85)
+end
+--------------------------------------------------------------------
+-- Toast Notifications
+--------------------------------------------------------------------
+local toastHolder = new("Frame", {
+	AnchorPoint = Vector2.new(1, 1),
+	Position = UDim2.new(1, -24, 1, -24),
+	Size = UDim2.fromOffset(290, 300),
+	BackgroundTransparency = 1,
+	Parent = gui,
+}, {
+	new("UIListLayout", {
+		Padding = UDim.new(0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		VerticalAlignment = Enum.VerticalAlignment.Bottom,
+	}),
+})
+local function notify(msg)
+	play("Pop")
+	local h = new("Frame", { Size = UDim2.fromOffset(280, 46), BackgroundTransparency = 1, Parent = toastHolder })
+	local t = new("Frame", {
+		Position = UDim2.fromOffset(330, 0),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.fromRGB(8, 8, 11),
+		BackgroundTransparency = 0.1,
+		BorderSizePixel = 0,
+		Parent = h,
+	})
+	corner(t, 14)
+	stroke(t, 0.6, 1)
+	new("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 14, 0.5, 0),
+		Size = UDim2.fromOffset(8, 8),
+		BackgroundColor3 = ACCENT,
+		BorderSizePixel = 0,
+		Parent = t,
+	}, { pill() })
+	textLabel({
+		Text = msg,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		Position = UDim2.fromOffset(32, 0),
+		Size = UDim2.new(1, -44, 1, 0),
+		TextWrapped = true,
+		Parent = t,
+	})
+	tween(t, 0.6, { Position = UDim2.fromOffset(0, 0) }, Enum.EasingStyle.Back)
+	local nv = Instance.new("NumberValue")
+	makeFader(t, nv)
+	tween(nv, 0.35, { Value = 1 })
+	task.delay(3, function()
+		tween(t, 0.4, { Position = UDim2.fromOffset(330, 0) }, Enum.EasingStyle.Quint, Enum.EasingDirection.In)
+		tween(nv, 0.4, { Value = 0 })
+		Debris:AddItem(h, 0.5)
+	end)
+end
+--------------------------------------------------------------------
+-- LOADER CARD + REAL ASSET PRELOAD
+--------------------------------------------------------------------
+local loaderActive = true
+local loadDone = false
+local uiReady = false
+local avatarThumb = nil
+local loaderAlpha = Instance.new("NumberValue")
+local loader, loaderScale
+do
+	local LOADER_W, LOADER_H = 330, 176
+	loader = new("Frame", {
+		Name = "Loader",
+		AnchorPoint = CENTER_ANCHOR,
+		Position = CENTER_POS,
+		Size = UDim2.fromOffset(LOADER_W, LOADER_H),
+		BackgroundColor3 = DARK,
+		BorderSizePixel = 0,
+		Active = true,
+		Parent = gui,
+	})
+	corner(loader, 22)
+	glassBase(loader, 0.7, 22)
+	loaderScale = new("UIScale", { Scale = 0.85, Parent = loader })
+	local loaderLogo = new("ImageLabel", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0, 42),
+		Size = UDim2.fromOffset(52, 52),
+		BackgroundTransparency = 1,
+		Image = CFG.LogoAsset,
+		ScaleType = Enum.ScaleType.Fit,
+		Parent = loader,
+	})
+	local loaderTitle = textLabel({
+		Text = CFG.Title,
+		TextSize = 17,
+		TextColor3 = CFG.TitleColor,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Position = UDim2.fromOffset(0, 72),
+		Size = UDim2.new(1, 0, 0, 22),
+		Parent = loader,
+	})
+	local okLF = pcall(function()
+		loaderTitle.FontFace = CFG.TitleFontFace
+	end)
+	if not okLF then
+		loaderTitle.Font = Enum.Font.GothamSemibold
+	end
+	textLabel({
+		Text = "Loading assets...",
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextColor3 = SUB,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Position = UDim2.fromOffset(0, 95),
+		Size = UDim2.new(1, 0, 0, 16),
+		Parent = loader,
+	})
+	local loaderTrack = new("Frame", {
+		Position = UDim2.fromOffset(28, 124),
+		Size = UDim2.new(1, -56, 0, 6),
+		BackgroundColor3 = Color3.fromRGB(46, 48, 58),
+		BackgroundTransparency = 0.2,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = loader,
+	}, { pill() })
+	local loaderFill = new("Frame", {
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0,
+		Parent = loaderTrack,
+	}, { pill() })
+	local shimmer = new("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(150, 156, 172)),
+			ColorSequenceKeypoint.new(0.5, WHITE),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(150, 156, 172)),
+		}),
+		Parent
